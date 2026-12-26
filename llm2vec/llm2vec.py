@@ -273,29 +273,45 @@ class LLM2Vec(nn.Module):
             raise ValueError(f"{self.pooling_mode} is not implemented yet.")
 
     def _convert_to_str(self, instruction, text):
-        tokenized_q = self.tokenizer(
-            text,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=self.max_length,
-            add_special_tokens=False,
-        )
-        tokenized_q_length = len(tokenized_q["input_ids"][0])
+        if self.doc_max_length < 0:
+            raise ValueError("doc_max_length must be non-negative")
 
-        while tokenized_q_length > self.doc_max_length:
-            reduction_ratio = self.doc_max_length / tokenized_q_length
-            reduced_length = int(len(text.split()) * reduction_ratio)
-            text = " ".join(text.split()[:reduced_length])
-            tokenized_q = self.tokenizer(
-                text,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=self.max_length,
+        if self.doc_max_length == 0:
+            text = ""
+
+        # A shorter tokenizer cap would hide documents over the token budget.
+        truncate = self.max_length is not None and self.max_length > self.doc_max_length
+
+        def token_count(value):
+            tokens = self.tokenizer(
+                value,
+                truncation=truncate,
+                max_length=self.max_length if truncate else None,
                 add_special_tokens=False,
             )
-            tokenized_q_length = len(tokenized_q["input_ids"][0])
+            return len(tokens["input_ids"])
+
+        while text:
+            length = token_count(text)
+            if length <= self.doc_max_length:
+                break
+
+            words = text.split()
+            reduced_length = int(len(words) * (self.doc_max_length / length))
+            if reduced_length == 0:
+                # No word would survive. Search for a fitting prefix in the
+                # original text so we never decode a partial Unicode character.
+                low, high = 0, len(text)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    if token_count(text[:mid]) <= self.doc_max_length:
+                        low = mid
+                    else:
+                        high = mid
+                text = text[:low]
+                break
+
+            text = " ".join(words[:reduced_length])
 
         return (
             f"{instruction.strip()} !@#$%^&*(){text}"
